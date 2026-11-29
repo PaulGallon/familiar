@@ -7,6 +7,7 @@ import {
   type Notify,
   type FamiliarPlugin,
 } from '@familiar-ai/core'
+import { createNodePhotonImages } from '@familiar-ai/core/node'
 import { WEB_RENDERING } from '../rendering.ts'
 import { OWNER_ID } from '../serve.ts'
 import { openDaemonWorkspace } from '../workspace.ts'
@@ -16,6 +17,7 @@ import { scriptOf, seedHousehold, startOf } from './household/seed.ts'
 import { household } from './household/story.ts'
 import { workshopPlugin } from './household/workshop.ts'
 import { createDemoModels, demoModelChoices } from './model.ts'
+import { demoForecast } from './scenarios/chat.ts'
 import { fillContext } from './scenarios/compaction.ts'
 import { checkDemoKey, demoFetch, demoSecret } from './scenarios/connections.ts'
 import { demoMcpFetch, demoMcpStdio } from './scenarios/mcp.ts'
@@ -25,7 +27,7 @@ const demoPlugin = definePlugin({
   name: 'demo',
   title: 'Demo',
   secrets: [demoSecret],
-  tools: [fillContext, seedMemory, checkDemoKey],
+  tools: [fillContext, seedMemory, checkDemoKey, demoForecast],
 })
 
 /**
@@ -63,6 +65,7 @@ export async function openDemo(
       fetch: demoFetch,
       mcpFetch: demoMcpFetch,
       mcpStdio: demoMcpStdio,
+      images: { processor: await createNodePhotonImages() },
     },
     story.familiars[0].name,
   )

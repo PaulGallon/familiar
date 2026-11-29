@@ -45,11 +45,60 @@ export function renderHiddenLauncher({
   )
 }
 
+/**
+ * As `renderHiddenLauncher`, for any command, with `env` set for it first:
+ * Task Scheduler runs with the user's own environment.
+ */
+function hiddenScript(command: string[], env: Record<string, string>) {
+  const vb = (value: string) => `"${value.replaceAll('"', '""')}"`
+  const line = command.map((part) => `"${part}"`).join(' ')
+  const setEnv = Object.entries(env).map(
+    ([key, value]) =>
+      `shell.Environment("Process")(${vb(key)}) = ${vb(value)}\r\n`,
+  )
+  return Buffer.from(
+    `\ufeffSet shell = CreateObject("WScript.Shell")\r\n${setEnv.join('')}WScript.Quit shell.Run(${vb(line)}, 0, True)\r\n`,
+    'utf16le',
+  )
+}
+
+/**
+ * A task with no trigger, run on demand, for `runJob`: the CLI with `args`
+ * as a process of its own, outside the service's tree, so stopping the
+ * service doesn't stop it. One at a time.
+ */
+export function renderJobTask(
+  { dataDir, node = process.execPath, cliPath }: ServiceOptions,
+  userId: string,
+  name: string,
+  args: string[],
+) {
+  const script = resolve(dataDir, `${name}-job.vbs`)
+  const launch = hiddenLaunch({ dataDir })
+  return {
+    script,
+    content: hiddenScript([node, cliPath, ...args], {
+      FAMILIAR_DATA_DIR: dataDir,
+      PATH: `${win32.dirname(node)};${process.env.PATH ?? ''}`,
+    }),
+    xml: `<?xml version="1.0"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Principals><Principal id="Owner"><UserId>${xml(userId)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings>
+<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+<ExecutionTimeLimit>PT1H</ExecutionTimeLimit>
+</Settings>
+<Actions Context="Owner"><Exec><Command>${xml(launch.command)}</Command><Arguments>${xml(`"${script}"`)}</Arguments><WorkingDirectory>${xml(dataDir)}</WorkingDirectory></Exec></Actions>
+</Task>
+`,
+  }
+}
+
 /** A separate process gives Task Scheduler an exit code and a tree to stop. */
 export function renderLauncher({
   dataDir,
   cliPath,
-  workDir = dirname(cliPath),
   node = process.execPath,
 }: ServiceOptions) {
   return `const { existsSync, openSync, writeSync } = require('node:fs');
@@ -67,17 +116,14 @@ const dockerDirs = [
 process.env.PATH += dockerDirs.length ? ';' + dockerDirs.join(';') : '';
 const log = openSync(${JSON.stringify(resolve(dataDir, 'service.log'))}, 'a', 0o600);
 const child = spawn(${JSON.stringify(node)}, [${JSON.stringify(cliPath)}, 'serve'], {
-  cwd: ${JSON.stringify(workDir)}, env: process.env, stdio: ['ignore', log, log], windowsHide: true,
+  cwd: ${JSON.stringify(dataDir)}, env: process.env, stdio: ['ignore', log, log], windowsHide: true,
 });
 child.on('error', (error) => { writeSync(log, String(error) + '\\n'); process.exitCode = 1; });
 child.on('exit', (code) => { process.exitCode = code ?? 1; });
 `
 }
 
-export function renderTask(
-  { dataDir, cliPath, workDir = dirname(cliPath) }: ServiceOptions,
-  userId: string,
-) {
+export function renderTask({ dataDir }: ServiceOptions, userId: string) {
   const launch = hiddenLaunch({ dataDir })
   // Omit a byte encoding so the XML also works as a Unicode COM string.
   return `<?xml version="1.0"?>
@@ -90,7 +136,7 @@ export function renderTask(
 <StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
 <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>
 </Settings>
-<Actions Context="Owner"><Exec><Command>${xml(launch.command)}</Command><Arguments>${xml(launch.args)}</Arguments><WorkingDirectory>${xml(workDir)}</WorkingDirectory></Exec></Actions>
+<Actions Context="Owner"><Exec><Command>${xml(launch.command)}</Command><Arguments>${xml(launch.args)}</Arguments><WorkingDirectory>${xml(dataDir)}</WorkingDirectory></Exec></Actions>
 </Task>
 `
 }
@@ -165,22 +211,30 @@ $link = (New-Object -ComObject WScript.Shell).CreateShortcut(${quote(shortcut)})
     }
     return { task, link }
   }
-  // Match the quoted launcher argument our task and shortcut emit, not a stale PID or another node.exe process.
-  const processIds = (): number[] =>
+  // Match the quoted argument we emit, not a stale PID or another process
+  // of the same program.
+  const processIds = (program: string, argument: string): number[] =>
     JSON.parse(
       powershell(`
 ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Object {
-  $_.Name -eq ${quote(win32.basename(node))} -and $_.CommandLine -and $_.CommandLine.IndexOf(${quote(args)}, [StringComparison]::OrdinalIgnoreCase) -ge 0
+  $_.Name -eq ${quote(program)} -and $_.CommandLine -and $_.CommandLine.IndexOf(${quote(argument)}, [StringComparison]::OrdinalIgnoreCase) -ge 0
 } | Select-Object -ExpandProperty ProcessId)
 `),
     )
-  const isRunning = () => existsSync(launcher) && processIds().length > 0
+  /** The daemon's launcher, as our task and shortcut start it. */
+  const daemonIds = () => processIds(win32.basename(node), args)
+  const isRunning = () => existsSync(launcher) && daemonIds().length > 0
+  /** Starts `args` hidden, as a process outside the daemon's tree. */
+  const launch = (args: string) =>
+    powershell(
+      `Start-Process -FilePath ${quote(hidden.command)} -ArgumentList ${quote(args)} -WorkingDirectory ${quote(options.dataDir)} -WindowStyle Hidden`,
+    )
   const stop = () => {
     const { task } = registration()
     if (task?.enabled) {
       schtasks('/Change', '/TN', name, '/DISABLE')
     }
-    for (const pid of processIds()) {
+    for (const pid of daemonIds()) {
       execFileSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -190,9 +244,7 @@ ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Ob
   const start = () => {
     const { task, link } = registration()
     if (link) {
-      powershell(
-        `Start-Process -FilePath ${quote(hidden.command)} -ArgumentList ${quote(hidden.args)} -WorkingDirectory ${quote(options.workDir ?? dirname(options.cliPath))} -WindowStyle Hidden`,
-      )
+      launch(hidden.args)
     } else if (task) {
       if (!task.enabled) {
         schtasks('/Change', '/TN', name, '/ENABLE')
@@ -209,6 +261,11 @@ ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Ob
     start()
   }
   return {
+    /** Whether this data folder's service is registered, running or not. */
+    isRegistered: () => {
+      const { task, link } = registration()
+      return Boolean(task ?? link)
+    },
     isRunning,
     stop,
     start,
@@ -247,7 +304,7 @@ ConvertTo-Json -Compress -InputObject @(Get-CimInstance Win32_Process | Where-Ob
           powershell(`
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut(${quote(shortcut)});
 $link.TargetPath = ${quote(hidden.command)}; $link.Arguments = ${quote(hidden.args)};
-$link.WorkingDirectory = ${quote(options.workDir ?? dirname(options.cliPath))}; $link.WindowStyle = 7; $link.Save()
+$link.WorkingDirectory = ${quote(options.dataDir)}; $link.WindowStyle = 7; $link.Save()
 `)
           console.log(
             'Task registration was refused. Using the Startup folder; automatic crash recovery is unavailable in this mode.',
@@ -260,6 +317,32 @@ $link.WorkingDirectory = ${quote(options.workDir ?? dirname(options.cliPath))}; 
       console.log(
         'Familiar Windows startup is installed and running. It starts when you log in.',
       )
+    },
+    /**
+     * Runs the CLI with `args` as a job of its own, outside the daemon's
+     * tree, so stopping the service doesn't stop it: as the on-demand task
+     * `Familiar-<name>-<user>`, or, where task registration was refused and
+     * the service starts from the Startup folder, launched as the service
+     * is, refusing a second while one runs.
+     */
+    runJob(jobName: string, args: string[]) {
+      const job = renderJobTask(options, userId, jobName, args)
+      const { link } = registration()
+      if (link) {
+        const script = `"${job.script}"`
+        if (processIds(win32.basename(hidden.command), script).length) {
+          throw new Error(`The ${jobName} job is already running.`)
+        }
+        writeFileSync(job.script, job.content, { mode: 0o600 })
+        launch(script)
+        return
+      }
+      const file = resolve(options.dataDir, `${jobName}-job.xml`)
+      writeFileSync(job.script, job.content, { mode: 0o600 })
+      writeFileSync(file, job.xml, { mode: 0o600 })
+      const task = `Familiar-${jobName}-${userId}`
+      schtasks('/Create', '/TN', task, '/XML', file, '/F')
+      schtasks('/Run', '/TN', task)
     },
     uninstall() {
       const current = registration()

@@ -7,6 +7,7 @@ import type {
   TaskId,
   Tx,
 } from '@earendil-works/pi-durable'
+import { IMAGE_LIMITS, isImageId, type ImageId } from '../images/types.ts'
 import { entriesOf } from '../pi/entries.ts'
 
 /** The entry kind people's messages are stored as. */
@@ -25,8 +26,15 @@ export type Author = {
   name: string
 }
 
-/** A person's message as stored, without parsing the model's copy. */
-export type MessageData = { author: Author; text: string } & InRoom
+/**
+ * A person's message as stored, without parsing the model's copy. `images`
+ * counts what it carried: the model's copy has the images themselves.
+ */
+export type MessageData = {
+  author: Author
+  text: string
+  images?: number
+} & InRoom
 
 /**
  * How a room input addresses this Familiar.
@@ -62,6 +70,36 @@ export const MESSAGE_LIMITS = {
   authorName: 128,
 } as const
 
+/**
+ * `images` as a message names them: at most `IMAGE_LIMITS.count` image IDs.
+ * Throws a MessageError otherwise. `post` checks each is stored.
+ */
+function admitImages(images: unknown): ImageId[] {
+  if (
+    !Array.isArray(images) ||
+    images.length > IMAGE_LIMITS.count ||
+    !images.every(isImageId)
+  ) {
+    throw new MessageError(
+      `A message may carry at most ${IMAGE_LIMITS.count} images, by image ID.`,
+    )
+  }
+  return images
+}
+
+/**
+ * `text` with how many images came with it, as the model reads a message it
+ * isn't shown the images of: in catch-up, and as memory files it. Model-facing
+ * only; hosts get the count as data and word it themselves.
+ */
+export function withImages(text: string, images = 0) {
+  if (!images) {
+    return text
+  }
+  const marker = `[${images} image${images === 1 ? '' : 's'}]`
+  return text ? `${text} ${marker}` : marker
+}
+
 /** A message the admission rules refuse; nothing was sent. */
 export class MessageError extends TypeError {}
 
@@ -94,13 +132,21 @@ const personRequestId = (author: Author, requestId: string) =>
 
 /**
  * Checks the words and request ID every message and note carries, and returns
- * them. Throws a MessageError for `what` they don't fit.
+ * them. Throws a MessageError for `what` they don't fit. `empty` allows no
+ * words, as for a message of images alone.
  */
 function admitText(
   what: string,
   { text, requestId }: { text: string; requestId: string },
+  empty = false,
 ) {
-  if (!bounded(text, MESSAGE_LIMITS.text)) {
+  const words =
+    empty && typeof text === 'string' && !text.trim()
+      ? ''
+      : bounded(text, MESSAGE_LIMITS.text)
+        ? text
+        : undefined
+  if (words === undefined) {
     throw new MessageError(
       `${what} needs text, of at most ${MESSAGE_LIMITS.text} characters.`,
     )
@@ -114,21 +160,30 @@ function admitText(
       `${what} needs a requestId of at most ${MESSAGE_LIMITS.requestId} characters.`,
     )
   }
-  return { text, requestId }
+  return { text: words, requestId }
 }
 
 /**
  * The single admission check for a person's message: a valid author, words
- * within bounds and a bounded request ID. Throws a MessageError otherwise.
+ * within bounds, images as `admitImages` allows, and a bounded request ID.
+ * Words may be left out only when it has images. Throws a MessageError
+ * otherwise.
  */
 export function admitMessage(message: {
   author: Author
   text: string
   requestId: string
+  images?: readonly ImageId[]
 }) {
   const author = authorSnapshot(message.author)
-  const { text, requestId } = admitText('A message', message)
-  return { author, text, requestId: personRequestId(author, requestId) }
+  const images = message.images === undefined ? [] : admitImages(message.images)
+  const { text, requestId } = admitText('A message', message, !!images.length)
+  return {
+    author,
+    text,
+    ...(images.length && { images }),
+    requestId: personRequestId(author, requestId),
+  }
 }
 
 /**
@@ -312,7 +367,7 @@ export function saidBy(entry: EntryRecord): Said | undefined {
     return {
       role: 'person',
       author: data.author,
-      text: data.text,
+      text: withImages(data.text, data.images),
       ...shown(data),
       at,
     }

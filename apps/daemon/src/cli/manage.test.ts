@@ -1,15 +1,15 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
-import { rename, signIn, status, uninstall, update } from './manage.ts'
+import { rename, signIn, status, uninstall } from './manage.ts'
 import { ensureDataDir, resolvePaths } from '../paths.ts'
-import { runNpm } from './npm.ts'
 import { openService } from './service/index.ts'
 import { readSettings, saveSettings } from '../settings.ts'
 import { signIn as login } from './sign-in.ts'
 import { publishedUrl, unpublish } from './tailnet.ts'
 
-vi.mock('./npm.ts', () => ({ runNpm: vi.fn() }))
 vi.mock('../paths.ts', () => ({
   ensureDataDir: vi.fn(),
   resolvePaths: vi.fn(),
@@ -27,7 +27,23 @@ const isRunning = vi.fn()
 const restart = vi.fn()
 const terminal = { question: vi.fn(), close: vi.fn() }
 const withStopped = vi.fn(async (run: () => Promise<void>) => run())
+let prefix: string
+const packageDir = () =>
+  resolve(
+    prefix,
+    process.platform === 'win32'
+      ? 'node_modules/familiar'
+      : 'lib/node_modules/familiar',
+  )
+const install = (version: string) =>
+  writeFileSync(
+    resolve(packageDir(), 'package.json'),
+    JSON.stringify({ version }),
+  )
 beforeEach(() => {
+  prefix = mkdtempSync(resolve(tmpdir(), 'familiar-prefix-'))
+  mkdirSync(packageDir(), { recursive: true })
+  install('0.4.3')
   vi.clearAllMocks()
   isRunning.mockReturnValue(true)
   vi.mocked(publishedUrl).mockReturnValue(
@@ -37,17 +53,11 @@ beforeEach(() => {
   vi.mocked(createInterface).mockReturnValue(terminal as never)
   vi.spyOn(console, 'log').mockImplementation(() => {})
   vi.mocked(resolvePaths).mockReturnValue({
-    cliPath: resolve(
-      '/custom',
-      process.platform === 'win32'
-        ? 'node_modules/familiar/familiar.js'
-        : 'lib/node_modules/familiar/familiar.js',
-    ),
+    cliPath: resolve(packageDir(), 'familiar.js'),
     dataDir: '/private/data',
     pluginsDir: '/private/data/plugins',
     avatarsDir: '/private/data/avatars',
     webDir: '/web',
-    workDir: '/app',
   })
   vi.mocked(openService).mockReturnValue({
     uninstall: remove,
@@ -65,34 +75,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.restoreAllMocks()
-})
-
-test('update targets this installation prefix while the service is suspended', async () => {
-  await update()
-  expect(withStopped).toHaveBeenCalledOnce()
-  expect(runNpm).toHaveBeenCalledWith(
-    [
-      'install',
-      '--global',
-      '--prefix',
-      resolve('/custom'),
-      'https://github.com/AidanZealley/familiar/releases/latest/download/familiar.tgz',
-    ],
-    { stdio: 'inherit' },
-  )
-})
-
-test('source checkouts cannot accidentally install a second copy through update', async () => {
-  vi.mocked(resolvePaths).mockReturnValue({
-    cliPath: '/repo/apps/daemon/src/cli.ts',
-    dataDir: '/private',
-    pluginsDir: '/private/plugins',
-    avatarsDir: '/private/avatars',
-    webDir: '/web',
-    workDir: '/app',
-  })
-  await expect(update()).rejects.toThrow('source checkout')
-  expect(runNpm).not.toHaveBeenCalled()
+  rmSync(prefix, { recursive: true, force: true })
 })
 
 test('uninstall removes the service and matching publication while preserving data', () => {
@@ -113,6 +96,9 @@ test('explicit sign-in suspends the daemon to avoid competing credential writers
 test('status reports the saved name, matching service and existing URLs without changing anything', () => {
   status()
   expect(readSettings).toHaveBeenCalledWith('/private/data', {})
+  expect(console.log).toHaveBeenCalledWith(
+    'Version: 0.4.3, updates from the latest release',
+  )
   expect(console.log).toHaveBeenCalledWith(
     'Tailnet: https://machine.example.ts.net:10000',
   )

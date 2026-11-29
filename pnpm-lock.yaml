@@ -179,6 +179,9 @@ importers:
       '@familiar-ai/client':
         specifier: workspace:*
         version: link:../../packages/client
+      '@familiar-ai/computer':
+        specifier: workspace:*
+        version: link:../../packages/computer
       '@fontsource-variable/geist':
         specifier: ^5.3.0
         version: 5.3.0
@@ -504,12 +507,6 @@ importers:
       '@modelcontextprotocol/client':
         specifier: 'catalog:'
         version: 2.4.0
-      '@modelcontextprotocol/server':
-        specifier: 'catalog:'
-        version: 2.4.0
-      playwright:
-        specifier: 1.65.1
-        version: 1.65.1
       zod:
         specifier: 4.6.7
         version: 4.6.7
@@ -517,9 +514,18 @@ importers:
       '@familiar-ai/core':
         specifier: workspace:*
         version: link:../core
+      '@modelcontextprotocol/server':
+        specifier: 'catalog:'
+        version: 2.4.0
       hono:
         specifier: 'catalog:'
         version: 4.13.13
+      playwright:
+        specifier: 1.65.1
+        version: 1.65.1
+      rolldown:
+        specifier: 1.2.15
+        version: 1.2.15
 
   packages/core:
     dependencies:
@@ -544,6 +550,9 @@ importers:
       hono:
         specifier: 'catalog:'
         version: 4.13.13
+      image-size:
+        specifier: 2.1.0
+        version: 2.1.0
       minisearch:
         specifier: 7.2.0
         version: 7.2.0
@@ -3900,6 +3909,11 @@ packages:
   ignore@7.0.14:
     resolution: {integrity: sha512-wCBiZ77u1tuWde6G/nfOtLaCTYcFDU5yCzARzK10y+rLhzYoL7a7yEemcopcc2Mzow7gZOIjnV2ym1NYmdiJOQ==}
     engines: {node: '>= 4'}
+
+  image-size@2.1.0:
+    resolution: {integrity: sha512-6Dbisa46RsgeAh3TMSFL2i8+uIFG+/LRmz6Q2oscSJJvXo1sOw3EgNO4M8jPl1P+gR1atJLDPrpclX4IHz63sA==}
+    engines: {node: '>=18'}
+    hasBin: true
 
   import-meta-resolve@4.2.0:
     resolution: {integrity: sha512-Iqv2fzaTQN28s/FwZAoFq0ZSs/7hMAHJVX+w8PZl3cY19Pxk6jFFalxQoIfW2826i/fDLXv8IiEZRIT0lDuWcg==}
@@ -9776,6 +9790,8 @@ snapshots:
   ignore@5.3.2: {}
 
   ignore@7.0.14: {}
+
+  image-size@2.1.0: {}
 
   import-meta-resolve@4.2.0: {}
 

@@ -1,10 +1,9 @@
-import { basename, dirname, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { ensureDataDir, resolvePaths } from '../paths.ts'
 import { openService } from './service/index.ts'
 import { readSettings, saveSettings } from '../settings.ts'
-import { runNpm } from './npm.ts'
 import { publishedUrl, unpublish } from './tailnet.ts'
+import { describeSource, installedPackage } from './update.ts'
 
 export function logs() {
   openService(resolvePaths()).logs()
@@ -18,39 +17,6 @@ export function uninstall() {
   console.log(
     `Removed the Familiar service. Your data remains in ${paths.dataDir}.`,
   )
-}
-
-export async function update() {
-  const paths = resolvePaths()
-  const packageDir = dirname(paths.cliPath)
-  if (
-    basename(paths.cliPath) !== 'familiar.js' ||
-    basename(dirname(packageDir)) !== 'node_modules'
-  ) {
-    throw new Error(
-      'This is a source checkout. Update it with git and pnpm service:install.',
-    )
-  }
-  const service = openService(paths)
-  // npm's default prefix can differ from the one the installer used. Update
-  // the actual installation, not a second global copy elsewhere on PATH.
-  const prefix = resolve(
-    packageDir,
-    process.platform === 'win32' ? '../..' : '../../..',
-  )
-  await service.withStopped(async () => {
-    runNpm(
-      [
-        'install',
-        '--global',
-        '--prefix',
-        prefix,
-        'https://github.com/AidanZealley/familiar/releases/latest/download/familiar.tgz',
-      ],
-      { stdio: 'inherit' },
-    )
-  })
-  console.log('Updated Familiar.')
 }
 
 export async function signIn() {
@@ -71,7 +37,13 @@ export function status() {
   const paths = resolvePaths()
   const settings = readSettings(paths.dataDir, {})
   const running = openService(paths).isRunning()
+  const installed = installedPackage(paths.cliPath)
   console.log(`Name: ${settings.name}`)
+  console.log(
+    installed
+      ? `Version: ${installed.version}, updates from ${describeSource(installed.source)}`
+      : 'Version: source checkout',
+  )
   console.log(`Service: ${running ? 'running' : 'stopped'}`)
   console.log(`Local: http://127.0.0.1:${settings.port}`)
   console.log(`Plugins: ${paths.pluginsDir}`)

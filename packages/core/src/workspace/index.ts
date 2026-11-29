@@ -16,6 +16,7 @@ import {
   createCodemodeExtension,
   type CodemodeToolOptions,
 } from '@earendil-works/pi-durable/codemode'
+import type { Allow } from '../access.ts'
 import {
   createAccount,
   type AccountApi,
@@ -28,7 +29,7 @@ import {
   type SecretStore,
 } from '../connections/index.ts'
 import { prunePluginToolSettings } from '../connections/tool-settings.ts'
-import { conversationExtension } from '../conversation/extension.ts'
+import { createConversationExtension } from '../conversation/extension.ts'
 import {
   installConversation,
   type ConversationApi,
@@ -50,9 +51,16 @@ import { createPersona } from '../persona.ts'
 import { createQuestions, type QuestionsApi } from '../questions/index.ts'
 import {
   createPlugins,
+  familiarSecrets,
   openPlugins,
   type FamiliarPlugin,
 } from '../plugins/index.ts'
+import {
+  createImages,
+  imagesExtension,
+  type ImagesApi,
+  type ImagesOptions,
+} from '../images/index.ts'
 import { createRooms, type RoomsApi } from '../rooms/index.ts'
 import { Shown } from '../rooms/log.ts'
 import { Rooms } from '../rooms/rooms.ts'
@@ -93,7 +101,7 @@ import {
   type ModelDefaults,
   type ModelDefaultsChange,
 } from './models.ts'
-import { removeFamiliar } from './remove.ts'
+import { deleteRemovedSecrets, removeFamiliar } from './remove.ts'
 
 export type { FamiliarId, FamiliarIdentity } from './familiars.ts'
 export type {
@@ -104,6 +112,12 @@ export { CapabilityError } from './capabilities.ts'
 export type { ModelDefaults, ModelDefaultsChange } from './models.ts'
 
 export type WorkspaceOptions = {
+  /**
+   * Host policy for room tool calls. Supplying it enables the approval-gated
+   * tools and shares familiar personas with one another in this workspace.
+   * Hosts can pass the same policy they use for HTTP.
+   */
+  allowRoomTools?: Allow
   storage: Storage
   models: Models
   /**
@@ -168,7 +182,11 @@ export type WorkspaceOptions = {
    * what the host names them.
    */
   people?: readonly Author[]
-  /** Where plugins' secrets are kept. Without it, every secret is missing. */
+  /**
+   * Where plugins' and MCP servers' secrets are kept. Give each workspace
+   * its own: nothing in a secret's key names its workspace, so two sharing
+   * one would share their secrets. Without it, every secret is missing.
+   */
   secrets?: SecretStore
   /**
    * How tools reach the network. A model can be talked into fetching any
@@ -182,6 +200,13 @@ export type WorkspaceOptions = {
   mcpFetch?: PluginFetch
   /** Optional host factory for owner-configured local MCP commands. */
   mcpStdio?: McpStdioFactory
+  /**
+   * How images people send are prepared: decoded, turned upright, shrunk
+   * and re-encoded to fit `IMAGE_LIMITS`, then kept in the workspace's own
+   * storage. Without it, uploads are refused as `unavailable` and messages
+   * carry words only.
+   */
+  images?: ImagesOptions
   /** Host-provided JavaScript runner. When supplied, chats also get Code Mode. */
   codemodeSandbox?: CodemodeToolOptions['sandbox']
   /**
@@ -314,8 +339,9 @@ export type Workspace = {
      * Removes it: stops its work and retires its configuration and memory.
      * It leaves every named room, which opens one it led and archives one
      * it leaves empty; its DMs stay readable but take no new messages.
-     * Rooms keep its replies, under its name then. Throws for no such
-     * Familiar.
+     * Rooms keep its replies, under its name then. Then deletes its saved
+     * logins. Throws for no such Familiar, or if deleting its logins
+     * failed: it's removed, and the next open deletes them.
      */
     remove(id: FamiliarId): Promise<void>
   }
@@ -358,6 +384,8 @@ export type Workspace = {
    * named rooms with one or more Familiars.
    */
   rooms: RoomsApi
+  /** The images messages carry: uploaded first, then named by a message. */
+  images: ImagesApi
   /** Settles on dismissal or a storage failure. Failed instances must be reopened. */
   readonly closed: Promise<SessionEnd>
   /** The owner's login with the models' provider, if the host passed `account`. */
@@ -422,6 +450,7 @@ export async function openWorkspace(
     )
 
     const rooms = createRooms(harness, {
+      allowTools: options.allowRoomTools,
       timeZone: options.timeZone,
       now: options.now ?? Date.now,
     })
@@ -446,6 +475,7 @@ export async function openWorkspace(
 
     const plugins = createPlugins({
       plugins: options.plugins ?? [],
+      questions,
       secrets: options.secrets,
       fetch: options.fetch,
       notify: options.notify,
@@ -457,10 +487,11 @@ export async function openWorkspace(
     // tools and sections come first.
     const extensions = [
       ...[
-        createPersona(options.hostInstructions),
-        conversationExtension,
+        createPersona(options.hostInstructions, !!options.allowRoomTools),
+        createConversationExtension(!!options.allowRoomTools),
         ...(account ? [account.extension] : []),
         createTime(options.timeZone),
+        imagesExtension,
         ...memory.extensions,
         schedules.extension,
         rooms.extension,
@@ -622,7 +653,13 @@ export async function openWorkspace(
       }
     }
 
+    const perFamiliar =
+      options.secrets && familiarSecrets(options.secrets, options.plugins ?? [])
+    // Logins a removal left, as when the process stopped before deleting
+    // them. A store that fails now leaves them for the next open.
+    await deleteRemovedSecrets(harness, perFamiliar, context).catch(() => {})
     const closePlugins = await openPlugins(options.plugins ?? [], {
+      familiarSecrets: perFamiliar,
       usersOf: async (plugin) => {
         const users: FamiliarId[] = []
         for (const { id } of await list()) {
@@ -639,8 +676,15 @@ export async function openWorkspace(
       throw error
     })
     // Plugins close however the workspace closes: dismissed, or its storage
-    // failed, even while they were opening.
-    const pluginsClosed = harness.closed.then(closePlugins)
+    // failed, even while they were opening. Then no secret write they began
+    // outlives it.
+    const pluginsClosed = harness.closed.then(async () => {
+      try {
+        await closePlugins()
+      } finally {
+        await perFamiliar?.close()
+      }
+    })
 
     // Finish whatever the last process left unfinished, once plugins know
     // the workspace: a resumed tool call may reach one.
@@ -673,6 +717,9 @@ export async function openWorkspace(
           await removeFamiliar(harness, id, context)
           opened.delete(id)
           pluginUsersChanged()
+          // Last: if it fails, the Familiar is still removed, and the next
+          // open deletes its logins.
+          await deleteRemovedSecrets(harness, perFamiliar, context)
         },
       },
       people: {
@@ -699,6 +746,7 @@ export async function openWorkspace(
       setModelDefaults: (change) =>
         harness.commit((tx) => settings.setDefaults(tx, change), context),
       rooms: rooms.api,
+      images: createImages(harness, options.images, options.now ?? Date.now),
       account: account?.api,
       mcp: mcp.api,
       connections: allConnections(

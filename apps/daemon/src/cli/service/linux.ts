@@ -8,6 +8,7 @@ import {
 } from 'node:fs'
 import { homedir, userInfo } from 'node:os'
 import { dirname, resolve } from 'node:path'
+import { ensureDataDir } from '../../paths.ts'
 import type { ServiceOptions } from './types.ts'
 
 type LinuxOptions = ServiceOptions & { unitDir?: string }
@@ -19,20 +20,22 @@ const quote = (value: string) => JSON.stringify(value.replaceAll('%', '%%'))
 export function renderUnit({
   dataDir,
   cliPath,
-  workDir = dirname(cliPath),
   node = process.execPath,
   path = process.env.PATH ?? '/usr/bin:/bin',
 }: ServiceOptions) {
-  if (/[\r\n]/.test(workDir)) {
-    throw new Error('The service working directory cannot contain a newline.')
+  if (/[\r\n]/.test(dataDir)) {
+    throw new Error('The data directory cannot contain a newline.')
   }
+  // Tools that write to their working directory, such as a browser MCP's
+  // output, write into the data folder, never into the package an update
+  // replaces.
   return `[Unit]
 Description=Familiar, a personal assistant
 After=network-online.target
 
 [Service]
 Type=exec
-WorkingDirectory=${workDir.replaceAll('%', '%%')}
+WorkingDirectory=${dataDir.replaceAll('%', '%%')}
 ExecStart=:${quote(node)} ${quote(cliPath)} serve
 Environment=${quote(`FAMILIAR_DATA_DIR=${dataDir}`)}
 Environment=FAMILIAR_HOST=127.0.0.1
@@ -43,6 +46,45 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 `
+}
+
+/**
+ * A command argument the service manager leaves as it is. It expands
+ * `${NAME}` in a transient unit's arguments, but never specifiers, and
+ * never the executable's path, which it resolves first. `$$` is the escape
+ * every version takes; `--expand-environment=no` is only from systemd 254.
+ */
+const literal = (arg: string) => arg.replaceAll('$', () => '$$')
+
+/**
+ * `systemd-run`'s arguments for `runJob`, with the service's environment.
+ * `Type=exec` makes it fail when the CLI can't be started, not only when
+ * the unit can't.
+ */
+export function jobCommand(
+  {
+    dataDir,
+    cliPath,
+    node = process.execPath,
+    path = process.env.PATH ?? '/usr/bin:/bin',
+  }: ServiceOptions,
+  name: string,
+  args: string[],
+) {
+  return [
+    '--user',
+    `--unit=familiar-${name}`,
+    // Forget it once it ends, failed or not, so the name is free again.
+    '--collect',
+    '--quiet',
+    '--property=Type=exec',
+    `--working-directory=${dataDir}`,
+    `--setenv=FAMILIAR_DATA_DIR=${dataDir}`,
+    `--setenv=PATH=${dirname(node)}:${path}`,
+    '--',
+    node,
+    ...[cliPath, ...args].map(literal),
+  ]
 }
 
 export function linuxService(options: LinuxOptions) {
@@ -85,6 +127,8 @@ export function linuxService(options: LinuxOptions) {
     systemctl('restart', 'familiar')
   }
   return {
+    /** Whether this data folder's service is registered, running or not. */
+    isRegistered: ownsData,
     isRunning: () => ownsData() && isRunning(),
     stop: () => {
       systemctl('stop', 'familiar')
@@ -99,6 +143,7 @@ export function linuxService(options: LinuxOptions) {
       const changed =
         !existsSync(unit) || readFileSync(unit, 'utf8') !== content
       if (changed) {
+        ensureDataDir(options.dataDir)
         mkdirSync(dirname(unit), { recursive: true })
         writeFileSync(unit, content)
         systemctl('daemon-reload')
@@ -142,10 +187,25 @@ export function linuxService(options: LinuxOptions) {
       rmSync(unit)
       systemctl('daemon-reload')
     },
-    logs() {
-      execFileSync('journalctl', ['--user', '-u', 'familiar', '-f'], {
-        stdio: 'inherit',
+    /**
+     * Runs the CLI with `args` as the transient unit `familiar-<name>`, in
+     * its own cgroup, so stopping the service doesn't stop it. systemd
+     * refuses a second while one runs.
+     */
+    runJob(name: string, args: string[]) {
+      execFileSync('systemd-run', jobCommand(options, name, args), {
+        stdio: ['ignore', 'pipe', 'pipe'],
       })
+    },
+    logs() {
+      // With the maintenance job's, such as an update that failed to start.
+      execFileSync(
+        'journalctl',
+        ['--user', '-u', 'familiar', '-u', 'familiar-maintenance', '-f'],
+        {
+          stdio: 'inherit',
+        },
+      )
     },
   }
 }

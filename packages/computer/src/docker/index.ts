@@ -10,6 +10,7 @@ import type {
   ComputerStatus,
 } from '../host.ts'
 import { ASLEEP, CONTROL_TOOL, PERSON_USED, PROGRESS_MS } from '../tools.ts'
+import imageJson from '../../image.json' with { type: 'json' }
 import manifest from '../../package.json' with { type: 'json' }
 import { coalesce } from './coalesce.ts'
 import { computerImage } from './image.ts'
@@ -39,7 +40,7 @@ export type DockerHostOptions = {
    * keep it for these images only. Default `COMPUTER_REPOSITORY`.
    */
   repository?: string
-  /** The image's tag. Default this package's version. */
+  /** The image's tag. Default its key, `COMPUTER_IMAGE`'s. */
   tag?: string
   /**
    * How long a computer runs without a call before it sleeps, given to each
@@ -61,11 +62,13 @@ export type DockerHostOptions = {
 export const COMPUTER_REPOSITORY = manifest.config.image
 
 /**
- * The computers' image, tagged with this package's version: each release
- * publishes its own, so a host runs the agent it was released with. A
- * checkout's version is `0.0.0`, the tag `pnpm image` builds.
+ * The computers' image, tagged with its key, a hash of what's in it, which
+ * `pnpm image` commits in `image.json`: a host runs the agent it was built
+ * with, and an update that changes nothing in the image keeps it, so no
+ * computer is replaced. CI publishes each key once; `pnpm image` builds a
+ * checkout's locally.
  */
-export const COMPUTER_IMAGE = `${COMPUTER_REPOSITORY}:${manifest.version}`
+export const COMPUTER_IMAGE = `${COMPUTER_REPOSITORY}:${imageJson.key}`
 
 /**
  * Longer than any tool's own limit: the agent stops its own calls first.
@@ -77,8 +80,15 @@ const CALL_MAX_MS = 15 * 60_000
 /** A control call this long without progress has an agent that stopped answering. */
 const CONTROL_SILENCE_MS = 3 * PROGRESS_MS
 
-const WOKE =
-  'Your computer was asleep, so it has just started: its files are as they were, but programs that were running have stopped.'
+/** How a call found its computer, if it started it. */
+type Started = 'woke' | 'replaced'
+
+/** What the Familiar is told when its call started the computer. */
+const STARTED: Record<Started, string> = {
+  woke: 'Your computer was asleep, so it has just started: its files are as they were, but programs that were running have stopped.',
+  replaced:
+    'Your computer was updated to a new version, so it has just started: its home folder is as it was, but programs that were running have stopped, and what was installed outside home is back only if apt installed it or ~/.familiar/setup.sh does.',
+}
 
 const failed = (text: string): CallToolResult => ({
   content: [{ type: 'text', text }],
@@ -117,7 +127,7 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
   const {
     hostId = 'default',
     repository = COMPUTER_REPOSITORY,
-    tag = manifest.version,
+    tag = imageJson.key,
     idleMs = 15 * 60_000,
     maxComputers = 10,
   } = options
@@ -162,14 +172,14 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
 
   /**
    * Makes what's wanted at its start true, once it's known. `answers`, for
-   * each computer a call waits on: whether it started it, or why it can't
-   * run. `failed`: what Docker failed to do, if anything.
+   * each computer a call waits on: how it started it, if it did, or why it
+   * can't run. `failed`: what Docker failed to do, if anything.
    */
   const pass = async () => {
     const wantedNow = wanted
     const waiting = awake
     awake = new Map()
-    const answers = new Map<FamiliarId, boolean | string>()
+    const answers = new Map<FamiliarId, { started?: Started } | string>()
     // Before the first sync, the list it will give: never "nobody". Once
     // the host has closed, nothing.
     const want = await Promise.race([wantedNow, closing])
@@ -212,7 +222,7 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
         await resources.createComputer(familiar)
       }
       if (restart === undefined || (found?.running && !restart)) {
-        return false
+        return {}
       }
       if (found?.running) {
         await resources.stop(familiar)
@@ -221,7 +231,7 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
       if (outdated) {
         void image.removeOld()
       }
-      return true
+      return { started: outdated ? 'replaced' : 'woke' } as const
     }
 
     try {
@@ -267,17 +277,21 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
     }
   }
 
-  /** Waits for the pass that runs the computer: whether it started it. */
+  /** Waits for the pass that runs the computer: how it started it, if it did. */
   const wake = async (familiar: FamiliarId, restart: boolean) => {
     awake.set(familiar, restart || (awake.get(familiar) ?? false))
     const answer = (await reconcile()).answers.get(familiar)!
     if (typeof answer === 'string') {
       throw new Error(answer)
     }
-    return answer
+    return answer.started
   }
 
-  type Connection = { client: Client; woke: boolean; gone: Promise<void> }
+  type Connection = {
+    client: Client
+    started: Started | undefined
+    gone: Promise<void>
+  }
   /**
    * Each awake computer's connection, shared by every call so a computer is
    * woken or restarted once for all of them. Only an entry's own end
@@ -286,11 +300,11 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
    */
   const clients = new Map<FamiliarId, Promise<Connection>>()
   const open = (familiar: FamiliarId, restart: boolean) => {
-    const connection = wake(familiar, restart).then(async (woke) => {
+    const connection = wake(familiar, restart).then(async (started) => {
       const { client, closed } = await connect(familiar)
       return {
         client,
-        woke,
+        started,
         gone: closed.then(() => void clients.delete(familiar)),
       }
     })
@@ -342,7 +356,9 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
     tool: string,
     args: Record<string, unknown>,
     options: CallOptions,
-  ): Promise<{ result: CallToolResult; woke: boolean } | { retry: string }> => {
+  ): Promise<
+    { result: CallToolResult; started?: Started } | { retry: string }
+  > => {
     const cached = clients.get(familiar)
     const connected = await (cached ?? open(familiar, restart)).then(
       (connection) => ({ connection }),
@@ -351,7 +367,7 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
     if ('retry' in connected) {
       return connected
     }
-    const { client, woke, gone } = connected.connection
+    const { client, started, gone } = connected.connection
     const result = (await client.callTool(
       { name: tool, arguments: args },
       { ...options, resetTimeoutOnProgress: true },
@@ -361,7 +377,7 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
       await gone
       return { retry: 'it went to sleep as it woke' }
     }
-    return { result, woke: !cached && woke }
+    return { result, started: cached ? undefined : started }
   }
 
   /**
@@ -374,7 +390,7 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
     args: Record<string, unknown>,
     options: CallOptions,
   ): Promise<
-    { result: CallToolResult; woke: boolean } | { failed: CallToolResult }
+    { result: CallToolResult; started?: Started } | { failed: CallToolResult }
   > => {
     const { state } = image
     if (state.state === 'setting-up') {
@@ -438,11 +454,19 @@ export function dockerHost(options: DockerHostOptions = {}): ComputerHost {
       if ('failed' in answer) {
         return answer.failed
       }
-      const { result, woke } = answer
-      return woke && !result._meta?.[PERSON_USED]
+      const { result, started } = answer
+      // A person who used the computer meanwhile is news enough, unless it
+      // was replaced: what changed in it is news to them too.
+      const told =
+        started === 'replaced' ||
+        (started === 'woke' && !result._meta?.[PERSON_USED])
+      return told
         ? {
             ...result,
-            content: [{ type: 'text', text: WOKE }, ...result.content],
+            content: [
+              { type: 'text', text: STARTED[started] },
+              ...result.content,
+            ],
           }
         : result
     },

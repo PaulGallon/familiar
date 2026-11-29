@@ -19,6 +19,12 @@ export type {
   NOTE_KIND,
   SCHEDULED_KIND,
 } from '../conversation/message.ts'
+export type {
+  IMAGE_LIMITS,
+  ImageErrorCode,
+  ImageId,
+  ImageRef,
+} from '../images/types.ts'
 export type { HistoryQuery, HistoryPage } from '../rooms/index.ts'
 export type {
   HandoffData,

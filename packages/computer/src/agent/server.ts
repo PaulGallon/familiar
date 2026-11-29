@@ -16,6 +16,8 @@ import {
   type ComputerTool,
   INFO_TOOL,
   PROGRESS_MS,
+  SIGN_IN_TOOL,
+  signInControls,
   type ComputerInfo,
   PERSON_USED,
   type ComputerToolName,
@@ -24,8 +26,10 @@ import { KEEP_TEXT } from '../shorten.ts'
 import type { Activity } from './activity.ts'
 import type { Browser } from './browser.ts'
 import type { CallKind, ComputerControl } from './control.ts'
+import { installedOn, type Restoring } from './restore.ts'
 import { screen } from './screen.ts'
 import { runCommand } from './shell.ts'
+import { signIn } from './sign-in.ts'
 
 type Args<Name extends ComputerToolName> = z.infer<
   (typeof computerTools)[Name]['input']
@@ -107,13 +111,15 @@ const kindOf = (name: string, tool: ComputerTool): CallKind => ({
  * browser, file system, `activity`, which counts every call but a look
  * (the info tool), and `control`, which says whether a call may run while
  * a person takes over. `home` is where commands run and relative paths
- * start.
+ * start. Familiar tools wait for `restored` to finish, and the first to run
+ * carries its note.
  */
 export function computerServer(
   browser: Browser,
   home: string,
   activity: Activity,
   control: ComputerControl,
+  restored: Restoring,
 ) {
   /** Runs `act` on the open page and answers with its snapshot after. */
   const onPage =
@@ -127,6 +133,14 @@ export function computerServer(
       await act(page, args, signal)
       return text((started ? STARTED : '') + (await browser.snapshot(page)))
     }
+
+  /** `result`'s text as the model may see it: see `Browser.mask`. */
+  const withoutSavedPasswords = (result: CallToolResult): CallToolResult => ({
+    ...result,
+    content: result.content.map((part) =>
+      part.type === 'text' ? { ...part, text: browser.mask(part.text) } : part,
+    ),
+  })
 
   const handlers: Handlers = {
     browser_snapshot: onPage(async () => {}),
@@ -200,50 +214,123 @@ export function computerServer(
         inputSchema: tool.input as z.ZodObject,
         annotations: annotationsOf(tool),
       },
-      async (args, ctx) =>
-        (await activity.run(name, args, async (call) => {
-          const { signal } = ctx.mcpReq
-          let stopWaiting = () => {}
-          try {
-            const outcome = await control.run(
-              call,
-              kindOf(name, tool),
-              signal,
-              () => (stopWaiting = progress(ctx, WAITING)),
-              // Its own failure is its result, so a note still goes with it.
-              (using) =>
-                handle(args, signal, using).catch((error: unknown) =>
-                  text(
-                    error instanceof Error ? error.message : String(error),
-                    true,
-                  ),
-                ),
-            )
-            if (!outcome.ran) {
-              return {
-                ...text(outcome.note, true),
-                _meta: { [PERSON_USED]: true },
-              }
-            }
-            const { value: result, note } = outcome
-            return note
-              ? {
-                  ...result,
-                  _meta: { ...result._meta, [PERSON_USED]: true },
-                  content: [{ type: 'text', text: note }, ...result.content],
+      async (args, ctx) => {
+        const result = await activity.run(
+          name,
+          args,
+          async (call): Promise<CallToolResult> => {
+            const { signal } = ctx.mcpReq
+            let stopWaiting = () => {}
+            try {
+              // A computer made again finishes restoring first, so the call
+              // finds what it had. Not under `control`, so a person taking
+              // over doesn't wait for it.
+              await restored.done
+              const outcome = await control.run(
+                call,
+                kindOf(name, tool),
+                signal,
+                () => (stopWaiting = progress(ctx, WAITING)),
+                // Its own failure is its result, so a note still goes with it,
+                // as does what restoring put back, for the first to run.
+                async (using): Promise<CallToolResult> => {
+                  const note = restored.takeNote()
+                  const result = await handle(args, signal, using).catch(
+                    (error: unknown) =>
+                      text(
+                        error instanceof Error ? error.message : String(error),
+                        true,
+                      ),
+                  )
+                  return note
+                    ? {
+                        ...result,
+                        content: [
+                          { type: 'text', text: note },
+                          ...result.content,
+                        ],
+                      }
+                    : result
+                },
+              )
+              if (!outcome.ran) {
+                return {
+                  ...text(outcome.note, true),
+                  _meta: { [PERSON_USED]: true },
                 }
-              : result
-          } catch (error) {
-            return text(
-              error instanceof Error ? error.message : String(error),
-              true,
-            )
-          } finally {
-            stopWaiting()
-          }
-        })) ?? ASLEEP_RESULT,
+              }
+              const { value: result, note } = outcome
+              return note
+                ? {
+                    ...result,
+                    _meta: { ...result._meta, [PERSON_USED]: true },
+                    content: [{ type: 'text', text: note }, ...result.content],
+                  }
+                : result
+            } catch (error) {
+              return text(
+                error instanceof Error ? error.message : String(error),
+                true,
+              )
+            } finally {
+              stopWaiting()
+            }
+          },
+        )
+        return result ? withoutSavedPasswords(result) : ASLEEP_RESULT
+      },
     )
   }
+  server.registerTool(
+    SIGN_IN_TOOL,
+    {
+      description: 'For the host: fill and submit a saved login.',
+      inputSchema: z.object({
+        origin: z.string(),
+        username: z.string(),
+        password: z.string(),
+        controls: signInControls,
+      }),
+    },
+    async (login, ctx) =>
+      (await activity.run(SIGN_IN_TOOL, {}, async (call) => {
+        const signal = ctx.mcpReq.signal
+        let stopWaiting = () => {}
+        try {
+          const outcome = await control.run(
+            call,
+            { reads: false, display: true },
+            signal,
+            () => (stopWaiting = progress(ctx, WAITING)),
+            async () => {
+              const shown = await browser.page({ open: false })
+              signal.throwIfAborted()
+              const { controls, ...credentials } = login
+              browser.filling(credentials.password)
+              return shown
+                ? signIn(shown.page, credentials, controls, signal)
+                : {
+                    text: "There's no open browser tab. Open the site's login page first.",
+                    isError: true,
+                  }
+            },
+          )
+          if (!outcome.ran) {
+            return text(outcome.note, true)
+          }
+          // An action only runs with no note: no one took over first.
+          return text(outcome.value.text, outcome.value.isError)
+        } catch {
+          // Never an error's own text: it could hold the login.
+          return text(
+            "Couldn't sign in. Check the browser before trying again.",
+            true,
+          )
+        } finally {
+          stopWaiting()
+        }
+      })) ?? ASLEEP_RESULT,
+  )
   server.registerTool(
     CONTROL_TOOL,
     {
@@ -273,7 +360,7 @@ export function computerServer(
     INFO_TOOL,
     {
       description:
-        'For the host, never a model: the open tabs and the system, as JSON.',
+        'For the host, never a model: the open tabs, the system and what is installed, as JSON.',
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true },
     },
@@ -287,6 +374,7 @@ export function computerServer(
         ),
         tabs: await browser.tabs(),
         system: { os: await osName(), architecture: machine() },
+        ...(await installedOn(home)),
       }
       return text(JSON.stringify(info))
     },

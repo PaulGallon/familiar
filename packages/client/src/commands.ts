@@ -1,4 +1,5 @@
 import { hc } from 'hono/client'
+import { uploadImage, type UploadOptions } from './images.ts'
 import type { ModelThinkingLevel } from '@earendil-works/pi-ai'
 import type { ModelRef } from '@earendil-works/pi-durable'
 import type {
@@ -301,34 +302,69 @@ export const familiarCommands = (api: Api, id: number) => {
   }
 }
 
-/** What one room does: posting, Stop and paging back. */
-export const roomCommands = (api: Api, id: number) => {
+/**
+ * What one room does: posting, uploading images, Stop and paging back.
+ * `baseUrl` is where the API is mounted, and `fetch` the host's own, if it
+ * gave one, for what Hono's client doesn't make: uploads and image URLs.
+ */
+export const roomCommands = (
+  api: Api,
+  id: number,
+  baseUrl: string,
+  fetch?: typeof globalThis.fetch,
+) => {
   const room = api.rooms[':room']
   const param = { room: String(id) }
+  const images = `${baseUrl}/rooms/${id}/images`
   return {
     /**
      * Posts a message as the signed-in person, addressing whoever
-     * `mentions` picks (see `composeMessage`).
+     * `mentions` picks (see `composeMessage`), with any `images`, by the
+     * IDs `uploadImage` gave them. `text` may be empty when it has images.
+     * Resolves to its `entry`, the ID it's committed as. A retry that
+     * passes the first attempt's `requestId` posts it once, and resolves to
+     * the same entry.
      */
-    send: (text: string, mentions?: Mention[]) =>
-      succeed(
+    send: (
+      text: string,
+      {
+        mentions,
+        images,
+        requestId = createRequestId(),
+      }: {
+        mentions?: Mention[]
+        images?: readonly string[]
+        requestId?: string
+      } = {},
+    ) =>
+      read(
         room.messages.$post({
           param,
           json: {
             text,
-            requestId: randomId(),
+            requestId,
             ...(mentions?.length && { mentions }),
+            ...(images?.length && { images: [...images] }),
           },
         }),
       ),
     /**
-     * Posts a note: context the room's Familiars see on their next turn,
-     * which no one replies to.
+     * Uploads an image for a message to carry; the server prepares it.
+     * Rejects with an ImageUploadError, whose `code` says why the server
+     * refused it, if it did. Reports progress unless the host gave `fetch`.
      */
-    note: (text: string) =>
-      succeed(
-        room.notes.$post({ param, json: { text, requestId: randomId() } }),
-      ),
+    uploadImage: (blob: Blob, options?: UploadOptions) =>
+      uploadImage(images, blob, fetch, options),
+    /** Where a stored image loads from, as for an `<img>`. */
+    imageUrl: (image: string) => `${images}/${image}`,
+    /**
+     * Posts a note: context the room's Familiars see on their next turn,
+     * which no one replies to. Resolves and retries as `send`.
+     */
+    note: (
+      text: string,
+      { requestId = createRequestId() }: { requestId?: string } = {},
+    ) => read(room.notes.$post({ param, json: { text, requestId } })),
     /**
      * Tries a failed reply's turn again, by the failed reply's entry ID;
      * asking twice starts it once.
@@ -373,9 +409,13 @@ const failed = async (response: Response) => {
   )
 }
 
-/** 32 hex characters. getRandomValues, unlike randomUUID, works outside
- * secure contexts, such as plain HTTP LAN and tailnet previews. */
-const randomId = () =>
+/**
+ * A request ID for `send` or `note`: 32 random hex characters. Made once
+ * per message, so each retry of it can pass the same one. getRandomValues,
+ * unlike randomUUID, works outside secure contexts, such as plain HTTP LAN
+ * and tailnet previews.
+ */
+export const createRequestId = () =>
   Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, '0'),
   ).join('')

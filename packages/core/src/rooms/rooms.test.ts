@@ -4,8 +4,9 @@ import {
 } from '@earendil-works/pi-ai/providers/faux'
 import type { AssistantMessage } from '@earendil-works/pi-ai'
 import type { EntryRecord, Storage } from '@earendil-works/pi-durable'
+import type { ImageProcessor } from '@earendil-works/pi-durable/tools'
 import { BACKGROUND_CONTEXT as context } from '@earendil-works/chord/context'
-import { expect, onTestFinished, test } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import {
   MESSAGE_KIND,
   MessageError,
@@ -127,7 +128,7 @@ const replies = async (room: RoomApi) =>
     .map((entry) => entry.data as unknown as ReplyData)
 
 /** A tool call, as the model's whole answer. */
-const call = (name: string, args: Record<string, string>) =>
+const call = (name: string, args: Record<string, string | string[]>) =>
   fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: 'toolUse' })
 
 /** What a request's Familiar was shown from the room with its input. */
@@ -212,7 +213,7 @@ test('a DM delivers a message to its Familiar once, and copies the answer back a
   ])
 })
 
-test('a message that mentions no one reaches every Familiar in the room, who reply in parallel or stay quiet; a mention goes only to whom it names', async () => {
+test('group messages reach every Familiar, and a mention marks a direct request', async () => {
   // Each answers "Dinner?" only once both are asked, so they must run at once.
   let asked = 0
   let bothAsked!: () => void
@@ -227,6 +228,12 @@ test('a message that mentions no one reaches every Familiar in the room, who rep
       }
       await both
       return echo(request)
+    }
+    if (
+      request.type === 'message' &&
+      !shown(request).includes('where you were mentioned')
+    ) {
+      return call('stay_quiet', {})
     }
     return echo(request)
   })
@@ -265,14 +272,18 @@ test('a message that mentions no one reaches every Familiar in the room, who rep
     addressed: 'open',
   })
 
-  // A mention goes to Bo alone; Bo's reply goes on to Ada.
+  // Ada hears the message as an open turn. Bo receives the direct request.
   await kitchen.post({
     author: AIDAN,
     text: '@Bo pudding?',
     requestId: 'm2',
     mentions: [mention(bo)],
   })
-  await expect.poll(async () => (await inputs(workspace, ada)).length).toBe(2)
+  await expect.poll(async () => (await inputs(workspace, ada)).length).toBe(3)
+  expect((await inputs(workspace, ada))[1]).toMatchObject({
+    text: '@Bo pudding?',
+    addressed: 'open',
+  })
   expect(
     (await replies(kitchen)).map((reply) => [reply.familiar, said(reply)]),
   ).toEqual([
@@ -301,7 +312,9 @@ test('Familiars reply to each other, by mention or to everyone else, until a rep
   const { workspace, create, room } = await open((request) =>
     request.type === 'reply'
       ? fauxAssistantMessage(`Re: ${request.text}`)
-      : fauxAssistantMessage('Re: @[Ada] hi'),
+      : shown(request).includes('where you were mentioned')
+        ? fauxAssistantMessage('Re: @[Ada] hi')
+        : call('stay_quiet', {}),
   )
   const [ada, bo] = [await create('Ada'), await create('Bo')]
   const kitchen = await room(
@@ -327,6 +340,113 @@ test('Familiars reply to each other, by mention or to everyone else, until a rep
   expect(chain.map((reply) => reply.familiar)).toEqual(
     Array.from({ length: MAX_DEPTH }, (_, index) => (index % 2 ? bo : ada)),
   )
+})
+
+const pendingApproval = async (room: RoomApi) => {
+  const watch = await room.watchTurns()
+  watch.start(async () => {})
+  try {
+    const pending = () =>
+      Object.values(watch.value)
+        .flatMap((turn) => ('questions' in turn ? (turn.questions ?? []) : []))
+        .at(0)
+    await vi.waitFor(() => expect(pending()).toBeDefined())
+    return pending()!
+  } finally {
+    await watch.stop()
+  }
+}
+
+test('an approved create_room opens a discussion as the calling Familiar', async () => {
+  const { workspace, create, room } = await open(
+    (request) => {
+      if (request.type === 'message' && request.text === 'Discuss with Bo') {
+        return call('create_room', {
+          name: 'Review',
+          familiars: [' bo '],
+          brief: 'Please review the plan.',
+        })
+      }
+      if (request.type === 'tool-result' && request.name === 'create_room') {
+        expect(request.isError).toBe(false)
+        return fauxAssistantMessage('Room created')
+      }
+      return request.type === 'reply' &&
+        request.text === 'Please review the plan.'
+        ? fauxAssistantMessage('Reviewed.')
+        : call('stay_quiet', {})
+    },
+    { allowRoomTools: () => true },
+  )
+  const ada = await create('Ada')
+  const bo = await create('Bo')
+  const dm = await room(await workspace.rooms.dm(ada, AIDAN.id))
+  await dm.post({ author: AIDAN, text: 'Discuss with Bo', requestId: 'create' })
+  const approval = await pendingApproval(dm)
+  expect(approval).toMatchObject({ kind: 'tool', tool: 'create_room' })
+  expect((await workspace.rooms.list()).map((room) => room.kind)).toEqual([
+    'dm',
+  ])
+  await workspace.questions.answer(approval.familiar, approval.id, {
+    action: 'accept',
+  })
+
+  await expect
+    .poll(async () => {
+      const review = (await workspace.rooms.list()).find(
+        (room) => room.kind === 'room',
+      )
+      if (!review) {
+        return undefined
+      }
+      return {
+        room: review,
+        replies: await replies(await room(review.id)),
+      }
+    })
+    .toMatchObject({
+      room: { name: 'Review', familiars: [ada, bo] },
+      replies: [
+        { familiar: ada, depth: 0 },
+        { familiar: bo, depth: 1 },
+      ],
+    })
+})
+
+test('an approved invitation lets the caller address the new Familiar in the same turn', async () => {
+  const { workspace, create, room } = await open(
+    (request) => {
+      if (request.type === 'message' && request.text === 'Invite Bo') {
+        return call('add_to_room', { familiars: ['Bo'] })
+      }
+      if (request.type === 'tool-result' && request.name === 'add_to_room') {
+        expect(request.isError).toBe(false)
+        return fauxAssistantMessage('@[Bo] Please review this.')
+      }
+      return request.type === 'reply' &&
+        request.text.includes('Please review this.')
+        ? fauxAssistantMessage('Reviewed.')
+        : call('stay_quiet', {})
+    },
+    { allowRoomTools: () => true },
+  )
+  const ada = await create('Ada')
+  const bo = await create('Bo')
+  const id = await workspace.rooms.create({ name: 'Review', familiars: [ada] })
+  const review = await room(id)
+  await review.post({ author: AIDAN, text: 'Invite Bo', requestId: 'invite' })
+  const approval = await pendingApproval(review)
+  expect(approval).toMatchObject({ kind: 'tool', tool: 'add_to_room' })
+  expect((await workspace.rooms.list())[0]).toMatchObject({ familiars: [ada] })
+  await workspace.questions.answer(approval.familiar, approval.id, {
+    action: 'accept',
+  })
+  await expect
+    .poll(() => replies(review))
+    .toMatchObject([
+      { familiar: ada, depth: 1, mentions: [{ id: String(bo) }] },
+      { familiar: bo, depth: 2 },
+    ])
 })
 
 test('a message from another room, sent while its Familiar is busy, is answered in its own room after that run ends', async () => {
@@ -364,7 +484,13 @@ test('a message from another room, sent while its Familiar is busy, is answered 
 })
 
 test('a Familiar coming back to a room is shown what it missed there, and the thread it left', async () => {
-  const { workspace, create, room } = await open(echo)
+  const { workspace, create, room } = await open((request) =>
+    request.type === 'message' &&
+    request.text.startsWith('@Bo ') &&
+    !shown(request).includes('where you were mentioned')
+      ? call('stay_quiet', {})
+      : echo(request),
+  )
   const [ada, bo] = [await create('Ada'), await create('Bo')]
   const kitchen = await room(
     await workspace.rooms.create({
@@ -388,25 +514,25 @@ test('a Familiar coming back to a room is shown what it missed there, and the th
 
   await say(kitchen, 'Paint the fence blue.')
   await say(dm, 'What time is it?')
+  await kitchen.note({ text: 'The paint ran out.', requestId: 'paint-note' })
   await say(kitchen, '@Bo buy the paint.', bo)
   await say(kitchen, 'Which colour?')
 
   const contexts = (await inputs(workspace, ada)).map((input) => input.context)
-  expect(contexts).toEqual([
+  expect(contexts.slice(0, 2)).toEqual([
     '[In #kitchen, where everyone hears it]',
     '[In your DM with Aidan]',
+  ])
+  expect(contexts[2]).toContain(
     [
       '[In #kitchen, where everyone hears it]',
       'Earlier in this room:',
       '[Aidan]: Paint the fence blue.',
       '[Ada]: Re: Paint the fence blue.',
       'Said here since your last turn:',
-      '[Aidan]: @Bo buy the paint.',
+      '[Note]: The paint ran out.',
     ].join('\n'),
-    // Bo's reply, delivered to Ada; her answer to "Which colour?" then
-    // has nothing new to show.
-    '[In #kitchen, where everyone hears it]',
-  ])
+  )
 })
 
 test("a host's note is shown to each Familiar on its next turn and causes no turn", async () => {
@@ -845,7 +971,9 @@ test("a Familiar's reply to another acts for the person whose message started it
     (request) => {
       switch (request.type) {
         case 'message':
-          return fauxAssistantMessage('İ see. @[Bo Peep] who is this for?')
+          return shown(request).includes('where you were mentioned')
+            ? fauxAssistantMessage('İ see. @[Bo Peep] who is this for?')
+            : call('stay_quiet', {})
         case 'reply':
           return request.from === 'Ada'
             ? call('whoami', {})
@@ -893,6 +1021,12 @@ test("removing a Familiar stops its turns and schedules, retires its memory, ope
           prompt: 'Remind Aidan to call Mum',
           at: '2099-01-01 09:00',
         })
+      }
+      if (
+        request.type === 'message' &&
+        shown(request).includes('where everyone hears it')
+      ) {
+        return call('stay_quiet', {})
       }
       if (request.type !== 'message' || !request.text.includes('hold')) {
         return echo(request)
@@ -1011,4 +1145,95 @@ test("filing treats another Familiar's reply delivered to a chat as said by that
     context: 'Re: Dinner?',
     label: 'said by Ada, another Familiar',
   })
+})
+
+/** A 1×1 PNG, as base64. */
+const PIXEL =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='
+
+/** Prepares an image by keeping it as it is, as Photon does a small one. */
+const keepImages: ImageProcessor = {
+  prepare: async (bytes, mimeType) => ({
+    data: btoa(String.fromCharCode(...bytes)),
+    mimeType,
+  }),
+}
+
+test('an uploaded image reaches the Familiars its message is delivered to; catch-up and memory see only how many', async () => {
+  const seen: ScriptedRequest[] = []
+  const storage = new ReopenableStorage()
+  const { workspace, dismiss, create, room } = await open(
+    (request) => {
+      seen.push(request)
+      return echo(request)
+    },
+    { storage, images: { processor: keepImages } },
+  )
+  const [ada, bo] = [await create('Ada'), await create('Bo')]
+  const id = await workspace.rooms.create({ name: 'kitchen', familiars: [ada] })
+  const kitchen = await room(id)
+  const ref = await workspace.images.upload(
+    Uint8Array.from(atob(PIXEL), (char) => char.charCodeAt(0)),
+  )
+  expect(ref).toEqual({
+    id: expect.stringMatching(/^[0-9a-f]{32}$/),
+    mimeType: 'image/png',
+    width: 1,
+    height: 1,
+  })
+  const message = {
+    author: AIDAN,
+    text: 'Look',
+    requestId: 'm1',
+    images: [ref.id],
+  }
+  const entry = await kitchen.post(message)
+  // A retry posts nothing more.
+  expect(await kitchen.post(message)).toBe(entry)
+  await expect.poll(async () => (await replies(kitchen)).length).toBe(1)
+  const messages = (await log(kitchen)).filter(
+    (each) => each.kind === MESSAGE_KIND,
+  )
+  expect(messages.map((each) => each.data)).toEqual([
+    expect.objectContaining({ images: [ref] }),
+  ])
+
+  // Ada's chat keeps a reference to the image; her request has its bytes,
+  // after the message's words.
+  const chat = (await read(() => workspace.familiars.get(ada)!.watch())).entries
+  const stored = chat.find((each) => each.kind === MESSAGE_KIND)!
+  expect(stored.model![0].content.at(-1)).toEqual({
+    type: 'image',
+    mimeType: 'image/png',
+    data: `familiar-image:${ref.id}`,
+  })
+  const input = seen
+    .find((request) => request.type === 'message')!
+    .context.messages.findLast((message) => message.role === 'user')!
+  expect(Array.isArray(input.content) && input.content.slice(-2)).toEqual([
+    { type: 'text', text: expect.stringMatching(/\nLook$/) },
+    { type: 'image', data: PIXEL, mimeType: 'image/png' },
+  ])
+
+  // Bo joins later and is shown the message as a line, without the image.
+  await workspace.rooms.update(id, { familiars: [ada, bo] })
+  await kitchen.post({
+    author: AIDAN,
+    text: '@Bo hi',
+    requestId: 'm2',
+    mentions: [mention(bo)],
+  })
+  await expect
+    .poll(async () => (await inputs(workspace, bo))[0]?.context)
+    .toContain('[Aidan]: Look [1 image]')
+  await dismiss()
+
+  // Memory files the words and how many images came with them.
+  const batch = await withHarness(storage, (harness) =>
+    harness.commit(
+      async (tx) => nextBatch(tx, ada, null, await tx.doc(People)),
+      context,
+    ),
+  )
+  expect(batch.messages[0].text).toBe('Look [1 image]')
 })

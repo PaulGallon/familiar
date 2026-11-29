@@ -16,6 +16,7 @@ import { ask } from './scenarios/ask.ts'
 import { compact } from './scenarios/compaction.ts'
 import { computer } from './scenarios/computer.ts'
 import { key } from './scenarios/connections.ts'
+import { login } from './scenarios/login.ts'
 import { mcp } from './scenarios/mcp.ts'
 import { memory } from './scenarios/memory.ts'
 import { remind, scheduledReply } from './scenarios/schedules.ts'
@@ -31,12 +32,32 @@ const scenarios = {
   slow,
   compact,
   computer,
+  login,
   error,
 }
 const replies: NonNullable<Scenario['replies']> = Object.assign(
   {},
   ...Object.values(scenarios).map((scenario) => scenario.replies),
 )
+
+/**
+ * How many images came with the message a request answers: the newest
+ * person's message, which a recall note may follow.
+ */
+const imagesIn = ({ context }: ScriptedRequest) => {
+  const input = context.messages.findLast(
+    (message) =>
+      message.role === 'user' &&
+      Array.isArray(message.content) &&
+      message.content.some(
+        (part) =>
+          part.type === 'text' && part.text.startsWith('[Message from '),
+      ),
+  )
+  return Array.isArray(input?.content)
+    ? input.content.filter((part) => part.type === 'image').length
+    : 0
+}
 
 /** The scenarios' answers to anything the household's script doesn't cover. */
 function scenarioReply(request: ScriptedRequest) {
@@ -58,6 +79,12 @@ function scenarioReply(request: ScriptedRequest) {
         fauxAssistantMessage(request.output)
       )
     case 'message': {
+      const images = imagesIn(request)
+      if (images) {
+        return fauxAssistantMessage(
+          `I can see the ${images === 1 ? 'image' : `${images} images`} you sent${request.text ? `, with "${request.text}"` : ''}.`,
+        )
+      }
       const matched = Object.entries(scenarios).find(([word]) =>
         new RegExp(`\\b${word}\\b`).test(request.text.toLowerCase()),
       )
@@ -103,7 +130,8 @@ const demoLogin: NonNullable<Provider['auth']['oauth']> = {
  */
 export function createDemoModels(script: Script, clock: DemoClock) {
   const respond = async (request: ScriptedRequest) => ({
-    ...(await (script.reply(request) ?? scenarioReply(request))),
+    ...(await (script.reply(request, !clock.catchingUp()) ??
+      scenarioReply(request))),
     timestamp: clock.now(),
   })
   const models = scriptedModels(respond, {

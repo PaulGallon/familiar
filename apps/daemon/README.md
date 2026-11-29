@@ -23,7 +23,7 @@ pnpm install
 pnpm dev
 ```
 
-This starts the scripted daemon on port 4318 and the UI on 5174 with disposable in-memory data. It opens on Rowan's household, a few days in: four Familiars, their DMs and rooms, memory, schedules and connections, with Spool still busy watching a print. The household is written as data in [src/demo/household/story.ts](src/demo/household/story.ts), each message with the replies it gets; add to it there. Anything the story doesn't script falls back to the scenarios: try `tool`, `memory`, `remind`, `key`, `mcp`, `slow`, `compact` or `error` in Juniper's DM, which has the demo plugin. Only the model and external services are simulated. Add scenarios under `src/demo/scenarios/` and register them in `src/demo/model.ts`.
+This starts the scripted daemon on port 4318 and the UI on 5174 with disposable in-memory data. It opens on Rowan's household, a few days in: four Familiars, their DMs and rooms, memory, schedules and connections, with Spool still busy watching a print. The household is written as data in [src/demo/household/story.ts](src/demo/household/story.ts), each message with the replies it gets; add to it there. Anything the story doesn't script falls back to the scenarios: try `tool`, `memory`, `remind`, `key`, `mcp`, `slow`, `compact` or `error` in Juniper's DM, which has the demo plugin. `computer` and `login` need the Familiar's computer turned on in its settings; `login` asks for a login in the chat's private form, and works without Docker. Only the model and external services are simulated. Add scenarios under `src/demo/scenarios/` and register them in `src/demo/model.ts`.
 
 `pnpm start` serves the real assistant; `pnpm sign-in` changes its saved provider login. In this package, `pnpm dev:live` starts a real daemon too. Use these only when you intend to work with that installation. Never run a second daemon over its storage. Leave the running service, port 4317 and its data untouched during ordinary development.
 
@@ -61,6 +61,6 @@ After the core build (pages, journal and one search), 2026-11-13, no model. Retr
 
 The model-backed evals' tests use scripted models and no network. LongMemEval is MIT licensed. The Hugging Face dataset card (`xiaowu0162/longmemeval-cleaned`) declares `license: mit`, and the code repository (`xiaowu0162/LongMemEval`) has `LICENSE`: "MIT License, Copyright (c) 2024 Di Wu". The release is downloaded once (277 MB, checked against its published SHA-256) into `~/.local/share/familiar-eval/longmemeval/` and never committed.
 
-`pnpm bundle` creates the installable tarball; `pnpm test:release` verifies it using temporary storage. Both run from the repository root. The [release workflow](../../.github/workflows/release.yml) publishes tagged releases.
+`pnpm bundle` creates the installable tarball; `pnpm test:release` verifies it using temporary storage. Both run from the repository root. The [publish workflow](../../.github/workflows/publish.yml) publishes tagged releases, and each push to `main` as a prerelease that the `main-build` pointer names.
 
 Start reading at `src/cli.ts`, the entry, then `src/daemon.ts`, which assembles the host, `src/serve.ts`, `src/config.ts` and `src/web/`, the web plugin. Platform setup is under `src/cli/`. Portable assistant capabilities belong in [core](../../packages/core/README.md), not this host.

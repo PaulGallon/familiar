@@ -34,6 +34,16 @@ export {
   MessageError,
   type Author,
 } from './conversation/message.ts'
+export {
+  IMAGE_LIMITS,
+  ImageError,
+  type ImageErrorCode,
+  type ImageId,
+  type ImageRef,
+  type ImagesApi,
+  type ImagesOptions,
+} from './images/index.ts'
+export type { ImageProcessor } from '@earendil-works/pi-durable/tools'
 export type { HistoryQuery, HistoryPage } from './rooms/index.ts'
 export {
   ModelError,
@@ -90,6 +100,7 @@ export {
   checkPlugins,
   definePlugin,
   type FamiliarPlugin,
+  type FamiliarSecrets,
   type FamiliarTool,
   type PluginClose,
   type PluginContext,

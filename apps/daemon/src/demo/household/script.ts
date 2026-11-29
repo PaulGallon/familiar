@@ -1,3 +1,4 @@
+import { setTimeout } from 'node:timers/promises'
 import type { AssistantMessage, ToolCall } from '@familiar-ai/core/models'
 import {
   fauxAssistantMessage,
@@ -19,6 +20,8 @@ type Args = ToolCall['arguments']
 
 /** One model response in a reply: thinking, then text, then tool calls. */
 export type Step = {
+  /** Time to leave the previous activity visible during a live demo. */
+  pauseMs?: number
   think?: string
   text?: string
   tools?: { name: string; args: Args }[]
@@ -96,10 +99,10 @@ const keyOf = ({ familiar, input }: Key) => `${familiar}\n${input}`
 
 /**
  * The household's replies, and how the scripted model finds the one it's
- * asked for. Each Familiar is recognised by its persona, which starts its
- * system prompt; a tool call's ID says which reply and step it came from.
+ * asked for: the request says which Familiar it's for, and a tool call's ID
+ * says which reply and step it came from.
  */
-export function createScript(familiars: { name: string; persona: string }[]) {
+export function createScript() {
   const replies: Reply[] = []
   const byKey = new Map<string, number>()
   // A failed reply's retry, by its key, and the keys that have failed.
@@ -121,8 +124,15 @@ export function createScript(familiars: { name: string; persona: string }[]) {
     }
   }
 
-  const respond = (index: number, at: number): AssistantMessage => {
+  const respond = async (
+    index: number,
+    at: number,
+    live: boolean,
+  ): Promise<AssistantMessage> => {
     const step = replies[index][at]
+    if (live && step.pauseMs) {
+      await setTimeout(step.pauseMs)
+    }
     const tools = (step.tools ?? []).map(({ name, args }, call) =>
       fauxToolCall(name, args, { id: `script-${index}-${at}-${call}` }),
     )
@@ -139,7 +149,7 @@ export function createScript(familiars: { name: string; persona: string }[]) {
   }
 
   /** The reply's next step, or undefined for a request it doesn't script. */
-  const reply = (request: ScriptedRequest) => {
+  const reply = (request: ScriptedRequest, live: boolean) => {
     const { context } = request
     if (request.type === 'tool-result') {
       // Notes such as recall's can follow the results.
@@ -150,19 +160,10 @@ export function createScript(familiars: { name: string; persona: string }[]) {
       const [, index, at] = /^script-(\d+)-(\d+)-/.exec(id) ?? []
       const next = Number(at) + 1
       return index !== undefined && replies[Number(index)][next]
-        ? respond(Number(index), next)
+        ? respond(Number(index), next, live)
         : undefined
     }
-    const prompt = context.messages
-      .flatMap((message) =>
-        message.role === 'system'
-          ? [textOf(message.content), ...Object.values(message.sections ?? {})]
-          : [],
-      )
-      .join('\n')
-    const familiar = familiars.find(({ persona }) =>
-      prompt.includes(persona),
-    )?.name
+    const { familiar } = request
     const input = inputOf(request)
     if (familiar === undefined || input === undefined) {
       return undefined
@@ -175,7 +176,7 @@ export function createScript(familiars: { name: string; persona: string }[]) {
     if (replies[index].some((step) => step.error)) {
       failed.add(key)
     }
-    return respond(index, 0)
+    return respond(index, 0, live)
   }
 
   return { add, reply }

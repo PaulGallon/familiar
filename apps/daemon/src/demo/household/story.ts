@@ -28,7 +28,6 @@ import {
 
 export type FamiliarSeed = {
   name: string
-  /** Starts with its name: the scripted model recognises it by its persona. */
   persona: string
   /** A portrait number; without one, the portrait its ID derives. */
   avatar?: string
@@ -100,6 +99,8 @@ export function household(now: number): Story {
   // The schedule tool's `YYYY-MM-DD HH:MM`.
   const minute = (at: number) => localMinute(at, DEMO_TIME_ZONE)
 
+  const toolDemoPrompt =
+    'Could you both check the time in London, and Juniper, check the forecast too?'
   const pipReminder = 'Remind Rowan to give Pip his joint supplement'
   const allotmentCheck =
     'Check the Willow Bank forecast and tell Rowan what needs doing at plot 26B'
@@ -110,7 +111,7 @@ export function household(now: number): Story {
       {
         name: 'Juniper',
         persona:
-          'You are Juniper, Rowan’s household Familiar: the flat at Kelham Court, Pip the greyhound, the heating, the shopping and the reminders. Warm, brief and practical.',
+          'You’re Rowan’s household Familiar: the flat at Kelham Court, Pip the greyhound, the heating, the shopping and the reminders. Warm, brief and practical.',
         avatar: '001',
         capabilities: {
           plugins: ['demo'],
@@ -120,21 +121,21 @@ export function household(now: number): Story {
       {
         name: 'Quill',
         persona:
-          'You are Quill, who keeps Rowan’s work at Westfold Archive in order: the inbox, the condition survey and meetings with Ada. Crisp and precise, never chatty.',
+          'You keep Rowan’s work at Westfold Archive in order: the inbox, the condition survey and meetings with Ada. Crisp and precise, never chatty.',
         avatar: '016',
         capabilities: { plugins: [], mcp: ['notes', 'time', 'nas'] },
       },
       {
         name: 'Moss',
         persona:
-          'You are Moss, Rowan’s gardener: allotment plot 26B with Saffron, and the new beds at Mum’s. Patient and seasonal, and fond of a good forecast.',
+          'You’re Rowan’s gardener: allotment plot 26B with Saffron, and the new beds at Mum’s. Patient and seasonal, and fond of a good forecast.',
         avatar: '055',
         capabilities: { plugins: [], mcp: ['home-assistant', 'notes'] },
       },
       {
         name: 'Spool',
         persona:
-          'You are Spool, who runs the 3D printer in the box room: what to print, in what, and whether it’s going well. Practical, and a little particular about tolerances.',
+          'You run the 3D printer in the box room: what to print, in what, and whether it’s going well. Practical, and a little particular about tolerances.',
         avatar: '106',
         capabilities: { plugins: ['workshop'], mcp: ['printer', 'nas'] },
         model: { provider: 'faux', modelId: 'faux-2' },
@@ -803,6 +804,49 @@ export function household(now: number): Story {
           {
             at: minutesAgo(70),
             note: 'Fenwick Gardens moved the site visit to 11:00.',
+          },
+        ],
+      },
+      {
+        name: 'Live tool calls',
+        familiars: ['Juniper', 'Quill'],
+        read: true,
+        history: [
+          {
+            at: minutesAgo(10),
+            say: toolDemoPrompt,
+            replies: {
+              Juniper: [
+                {
+                  ...use('current_time', { timeZone: 'Europe/London' }),
+                  pauseMs: 1000,
+                },
+                {
+                  ...use('demo_forecast', { city: 'London' }),
+                  pauseMs: 3000,
+                },
+                {
+                  ...say(
+                    '@[Quill], I checked the London clock too. The forecast says light rain and 9°C.',
+                  ),
+                  pauseMs: 6000,
+                },
+              ],
+              Quill: [
+                {
+                  ...use('current_time', { timeZone: 'Europe/London' }),
+                  pauseMs: 2000,
+                },
+                {
+                  ...say('@[Juniper], I used the London clock for my check.'),
+                  pauseMs: 6000,
+                },
+              ],
+            },
+          },
+          {
+            at: minutesAgo(9),
+            note: `To replay the tool calls, send “${toolDemoPrompt}” again.`,
           },
         ],
       },

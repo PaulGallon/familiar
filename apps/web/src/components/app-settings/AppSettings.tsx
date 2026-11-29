@@ -1,8 +1,10 @@
 import {
+  ArrowCircleUpIcon,
   GearSixIcon,
   BellIcon,
   CpuIcon,
   DesktopTowerIcon,
+  ArrowClockwiseIcon,
   KeyIcon,
   PaletteIcon,
   PlugIcon,
@@ -10,18 +12,22 @@ import {
   UserIcon,
 } from '@phosphor-icons/react'
 import { useQuery } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
 import { Connections, useNeedsAttention } from '@/components/connections'
 import { NotificationSetting } from '@/components/notification-setting'
 import { SettingsDialog } from '@/components/settings-dialog'
 import { Badge } from '@/components/ui/badge'
 import { computerLimitQuery } from '@/lib/computers'
 import { useWorkspace } from '@/lib/familiar'
+import { updateQuery } from '@/lib/updates'
 import { AppearanceSettings } from './components/appearance-settings'
 import { ComputerLimit } from './components/computer-limit'
 import { ComputersOverview } from './components/computers-overview'
 import { DefaultTools } from './components/default-tools'
 import { ModelDefaults } from './components/model-defaults'
 import { Providers } from './components/providers'
+import { RestartAction } from './components/restart-action'
+import { Updates } from './components/updates'
 import { YourProfile } from './components/your-profile'
 
 /** The one Settings: you and this device, then the workspace. */
@@ -30,6 +36,8 @@ export const AppSettings = () => {
   const me = useWorkspace((state) => state.me)
   // Only where the daemon keeps the limit.
   const { data: maxComputers } = useQuery(computerLimitQuery)
+  // Only where the daemon updates its own installation.
+  const { data: update } = useQuery(updateQuery)
 
   return (
     <SettingsDialog
@@ -116,7 +124,7 @@ export const AppSettings = () => {
               keywords:
                 'api keys chatgpt sign in sign out openai anthropic claude google gemini xai grok openrouter',
               description:
-                "Where Familiars' models come from. A provider's models are offered once it has a key, after Familiar restarts.",
+                "Where Familiars' models come from. A provider's models are offered once it has a key and Familiar has restarted.",
               content: <Providers />,
             },
             ...(maxComputers != null
@@ -141,8 +149,40 @@ export const AppSettings = () => {
                   },
                 ]
               : []),
+            ...(update
+              ? [
+                  {
+                    id: 'updates',
+                    label: 'Updates',
+                    icon: ArrowCircleUpIcon,
+                    keywords: 'version update upgrade release main restart',
+                    description:
+                      'The version Familiar runs, and updating it. Familiar restarts to finish.',
+                    content: <Updates />,
+                  },
+                ]
+              : []),
           ],
         },
+        // Only where the daemon can say whether it can restart itself.
+        ...(update
+          ? [
+              {
+                label: 'Actions',
+                actions: [
+                  {
+                    id: 'restart',
+                    label: 'Restart',
+                    icon: ArrowClockwiseIcon,
+                    keywords: 'restart reload service keys plugins',
+                    render: (link: ReactElement) => (
+                      <RestartAction link={link} info={update} />
+                    ),
+                  },
+                ],
+              },
+            ]
+          : []),
       ]}
     />
   )

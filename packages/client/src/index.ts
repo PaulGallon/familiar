@@ -5,15 +5,18 @@ export type { FamiliarState, FamiliarStore } from './familiar.ts'
 export { createRoomStore } from './room.ts'
 export type { RoomState, RoomStore } from './room.ts'
 export type { Store, StoreOptions } from './mirror.ts'
+export { createRequestId } from './commands.ts'
 export type { FamiliarChange, RoomChange, RoomSetup } from './commands.ts'
 export type { Connection } from './events.ts'
 export { composeMessage, type Picked } from './mentions.ts'
+export { IMAGE_LIMITS, ImageUploadError, type UploadOptions } from './images.ts'
 export { toRoomTranscript } from './transcript.ts'
 export type {
   ToolCall,
   Transcript,
   TranscriptItem,
   TranscriptGap,
+  TranscriptImage,
   Retrying,
   ReplyingFamiliar,
 } from './transcript.ts'
@@ -33,6 +36,8 @@ export type {
   McpConnectionInfo,
   McpServer,
   MemoryState,
+  ImageErrorCode,
+  ImageRef,
   Mention,
   ModelDefaults,
   ModelDefaultsChange,
